@@ -18,6 +18,29 @@ from datetime import date
 import numpy as np
 
 
+def load_npz(path: str) -> PricePanel:
+    """tools/fetch_data.py가 저장한 파일을 PricePanel로 읽는다.
+
+    adjusted 플래그가 False면 PricePanel이 생성을 거부하므로, 수정주가가
+    아닌 데이터가 백테스트로 흘러드는 경로가 여기서 막힌다.
+    """
+    z = np.load(path, allow_pickle=False)
+    dates = tuple(date.fromisoformat(s) for s in z["dates"])
+    tickers = tuple(str(t) for t in z["tickers"])
+    listed = {}
+    if "listed_since" in z:
+        listed = {tk: date.fromisoformat(s) for tk, s in zip(tickers, z["listed_since"])}
+    return PricePanel(
+        tickers=tickers, dates=dates,
+        open=z["open"], high=z["high"], low=z["low"], close=z["close"],
+        value=z["value"], market_cap=z["market_cap"],
+        adjusted=bool(z["adjusted"][0]) if "adjusted" in z else False,
+        listed_since=listed,
+        per=z["per"] if "per" in z else None,
+        pbr=z["pbr"] if "pbr" in z else None,
+    )
+
+
 class LookAheadError(RuntimeError):
     """시뮬레이션 시점 이후의 데이터를 요청했다."""
 
@@ -51,6 +74,9 @@ class PricePanel:
     market_cap: np.ndarray           # 시가총액(원)
     adjusted: bool                   # 수정주가 여부. False면 사용 거부.
     listed_since: dict[str, date] = field(default_factory=dict)  # 상장일(§1-1 3년 조건)
+    per: np.ndarray | None = None    # §1-3 밸류 배제 필터
+    pbr: np.ndarray | None = None    # §1-3, §2-3 우선순위, §5-2 K 조정
+    sectors: dict[str, str] = field(default_factory=dict)        # §6 섹터당 2종목
 
     def __post_init__(self) -> None:
         if not self.adjusted:
@@ -60,8 +86,13 @@ class PricePanel:
                 "§4 손절을 오작동시킨다."
             )
         n_d, n_t = len(self.dates), len(self.tickers)
-        for name in ("open", "high", "low", "close", "value", "market_cap"):
+        required = ("open", "high", "low", "close", "value", "market_cap")
+        for name in (*required, "per", "pbr"):
             arr = getattr(self, name)
+            if arr is None:
+                if name in required:
+                    raise ValueError(f"{name}는 필수다")
+                continue
             if arr.shape != (n_d, n_t):
                 raise ValueError(f"{name}.shape={arr.shape}, expected {(n_d, n_t)}")
         if list(self.dates) != sorted(set(self.dates)):
@@ -144,6 +175,47 @@ class AsOfView:
 
     def market_cap(self, ticker: str) -> float:
         return float(self._series("market_cap", ticker, 1)[-1])
+
+    def avg_value(self, ticker: str, n: int = 20) -> float | None:
+        """최근 n일 평균 거래대금 (§1-1 하한, §1-4 유동성 제약)."""
+        v = self._series("value", ticker, n)
+        v = v[~np.isnan(v)]
+        return float(np.mean(v)) if v.size == n else None
+
+    # -- 밸류에이션 (§1-3, §2-3, §5-2) --------------------------------------
+
+    def _valuation(self, field_name: str, ticker: str) -> float | None:
+        arr = getattr(self._panel, field_name)
+        if arr is None:
+            return None
+        j = self._ti.get(ticker)
+        if j is None:
+            raise KeyError(f"unknown ticker: {ticker}")
+        x = float(arr[self._t, j])
+        # PER/PBR은 0 이하면 의미가 없다 (적자·자본잠식). 판정 불가로 처리한다.
+        return None if (np.isnan(x) or x <= 0.0) else x
+
+    def per(self, ticker: str) -> float | None:
+        return self._valuation("per", ticker)
+
+    def pbr(self, ticker: str) -> float | None:
+        return self._valuation("pbr", ticker)
+
+    def valuation_cross_section(self, field_name: str, tickers: list[str]) -> np.ndarray:
+        """t 시점 유니버스의 PER/PBR 분포. 백분위 계산용.
+
+        §1-3: 백분위는 **그날의 유니버스 전체**를 기준으로 매일 다시 계산한다.
+        """
+        arr = getattr(self._panel, field_name)
+        if arr is None:
+            return np.array([])
+        row = arr[self._t]
+        vals = np.array([row[self._ti[tk]] for tk in tickers if tk in self._ti])
+        vals = vals[~np.isnan(vals)]
+        return vals[vals > 0.0]
+
+    def sector(self, ticker: str) -> str | None:
+        return self._panel.sectors.get(ticker)
 
     # -- 유니버스 ----------------------------------------------------------
 

@@ -12,8 +12,8 @@
 | 단계 | 상태 |
 |---|---|
 | ① 규칙 문서화 | 🟡 초안 (v0.2) — 검토 대기 |
-| ② 백테스트 엔진 | 🟡 **편향 차단 검증 완료** (33 tests) · 엔진 루프 미구현 |
-| ③ 인샘플 백테스트 | ⬜ |
+| ② 백테스트 엔진 | ✅ **완료** — 편향 차단 + 엔진 + 지표 (50 tests) |
+| ③ 인샘플 백테스트 | 🟡 하네스 완성 · **실데이터 대기** (로컬에서 수집 필요) |
 | ④ 아웃샘플 검증 | ⬜ |
 | ⑤ 모의투자 (최소 3개월) | ⬜ |
 | ⑥ 소액 실전 (300만원) | ⬜ |
@@ -37,15 +37,31 @@ docs/execution-system.md  자동매매 실행 시스템 설계서. 전략은 다
 
 backtest/data.py          미래참조·생존편향 방화벽, PIT 재무 저장소
 backtest/indicators.py    §2-2 판정식 (MA/RSI/ATR). 시프트 규약을 함수명에 고정
+backtest/rules.py         §1~§6 판정. 전부 순수 함수, 모든 거부에 사유를 남김
+backtest/engine.py        일자별 이벤트 루프 (시가 체결 -> 종가 신호)
+backtest/metrics.py       §9-③ 성과 지표 + 왼쪽 꼬리
 backtest/costs.py         §7 비용 모델
 
 tests/test_biases.py      §9-② 4종 편향 차단 검증  <- ②단계의 통과 기준
 tests/test_indicators.py  지표 정확성 (Wilder 원전 손검산)
+tests/test_engine.py      §3~§6 한도가 실제로 지켜지는지 + 엔진 절단 불변성
 tests/synthetic.py        합성 데이터 생성기
 
 tools/position_sizer.py   §3/§4/§6 계산기 (의존성 없음)
+tools/run_backtest.py     백테스트 실행 + §9-1 비교 실험
 tools/fetch_data.py       KRX 데이터 수집. ⚠️ 로컬 실행 전용 (아래 참조)
 ```
+
+### 하루의 순서
+
+```
+시가 ──▶ [1] 전일 신호 집행 (매도 먼저, 그다음 매수)
+  │
+종가 ──▶ [2] 평가 → [3] 서킷브레이커 → [4] 내일 신호 생성
+```
+
+[4]는 `AsOfView(t)`만 본다 — **자기가 체결될 가격을 볼 수 없다.**
+신호와 집행이 같은 날 같은 가격을 쓰면 그 백테스트는 현실에서 재현되지 않는다.
 
 ### 데이터는 로컬에서만 받을 수 있다
 
@@ -82,8 +98,9 @@ tools/fetch_data.py       KRX 데이터 수집. ⚠️ 로컬 실행 전용 (아
 ## 실행
 
 ```bash
-python3 tools/position_sizer.py       # 사이징/리스크 계산 예시
-python3 -m pytest tests/ -q           # 편향 차단 + 지표 검증 (33 tests)
+python3 tools/position_sizer.py            # 사이징/리스크 계산 예시
+python3 -m pytest tests/ -q                # 전체 검증 (50 tests)
+python3 tools/run_backtest.py --diagnose   # 합성 데이터 데모 + 거부 사유 분포
 ```
 
 데이터 수집은 로컬 PC에서:

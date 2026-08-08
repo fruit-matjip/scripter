@@ -99,18 +99,124 @@ def truncate(panel: PricePanel, n_days: int) -> PricePanel:
     절단 불변성 테스트의 핵심 도구. "미래를 아예 존재하지 않게 만든"
     패널에서 계산한 값이 원본과 같아야 미래참조가 없는 것이다.
     """
+    cut = lambda a: None if a is None else a[:n_days].copy()  # noqa: E731
     return PricePanel(
         tickers=panel.tickers,
         dates=panel.dates[:n_days],
-        open=panel.open[:n_days].copy(),
-        high=panel.high[:n_days].copy(),
-        low=panel.low[:n_days].copy(),
-        close=panel.close[:n_days].copy(),
-        value=panel.value[:n_days].copy(),
-        market_cap=panel.market_cap[:n_days].copy(),
+        open=cut(panel.open),
+        high=cut(panel.high),
+        low=cut(panel.low),
+        close=cut(panel.close),
+        value=cut(panel.value),
+        market_cap=cut(panel.market_cap),
         adjusted=panel.adjusted,
         listed_since=dict(panel.listed_since),
+        # per/pbr/sectors를 빠뜨리면 절단 패널에서만 §1-3과 §6이 사라져
+        # 불변성 테스트가 엔진이 아니라 이 헬퍼의 버그를 잡게 된다.
+        per=cut(panel.per),
+        pbr=cut(panel.pbr),
+        sectors=dict(panel.sectors),
     )
+
+
+def sawtooth(
+    n: int, *, up_days: int = 80, down_days: int = 30,
+    up_total: float = 0.30, down_total: float = 0.18,
+    start: float = 50_000.0, phase: int = 0,
+) -> np.ndarray:
+    """상승 추세 안에 주기적 눌림목이 있는 결정론적 시계열.
+
+    §2-2 진입 조건은 매우 좁아서 난수 보행으로는 신호가 거의 안 난다.
+    엔진을 테스트하려면 조건을 **의도적으로 만족시키는** 데이터가 필요하다.
+
+    한 주기 = up_days 상승 + down_days 하락. 순변화는 상승(1.30 × 0.82 = 1.066)
+    이므로 MA200이 우상향하고(§2-2 B), 하락 끝에서
+      - 종가/60일최고 ≈ 0.82  -> §2-2 C 통과 (0.75~0.90)
+      - RSI(전일)      매우 낮음 -> §2-2 D 통과
+      - 첫 반등일에 종가 > 전일 -> §2-2 E 통과
+    가 성립한다.
+    """
+    cycle = up_days + down_days
+    up_step = (1.0 + up_total) ** (1.0 / up_days)
+    down_step = (1.0 - down_total) ** (1.0 / down_days)
+    out = np.empty(n)
+    px = start
+    for i in range(n):
+        out[i] = px
+        px *= up_step if ((i + phase) % cycle) < up_days else down_step
+    return out
+
+
+def make_trending_panel(
+    n_days: int = 1400,
+    n_tickers: int = 6,
+    *,
+    start_date: date = date(2018, 1, 2),
+    crash_at: int | None = None,
+    crash_pct: float = 0.45,
+    gap_crash_at: int | None = None,
+    gap_crash_pct: float = 0.35,
+) -> tuple[PricePanel, np.ndarray]:
+    """엔진 통합 테스트용 패널 + 시장지수.
+
+    종목마다 위상을 어긋나게 해서 신호가 같은 날 몰리지 않게 한다.
+    PBR/PER은 종목별 상수로 두어 §1-3 배제와 §2-3 우선순위가 결정론적이 되게 한다.
+
+    crash_at    : 그 시점부터 40거래일에 걸쳐 crash_pct만큼 하락 (완만한 급락)
+    gap_crash_at: 그날 **하루 만에** gap_crash_pct만큼 갭 하락
+
+    둘을 구분하는 이유가 있다. 완만한 하락은 트레일링 스탑(§5-1)이 잡아내지만,
+    갭 하락은 손절가를 건너뛴다. 규칙서 §6-2가 "단일 종목 −25%에 도달했다는
+    것은 갭 하락으로 손절을 건너뛰었다는 뜻"이라고 쓴 바로 그 상황이며,
+    §4의 "다음날 시가가 손절가보다 아래여도 그대로 시가에 판다"를 검증한다.
+    """
+    dates = trading_days(start_date, n_days)
+    tickers = tuple(f"{i + 1:06d}" for i in range(n_tickers))
+
+    o = np.empty((n_days, n_tickers)); h = np.empty_like(o)
+    lo = np.empty_like(o); c = np.empty_like(o)
+    val = np.full((n_days, n_tickers), 50_000_000_000.0)
+    cap = np.empty_like(o)
+    per = np.empty_like(o); pbr = np.empty_like(o)
+
+    for j in range(n_tickers):
+        # up_total=0.42는 임의값이 아니다. §2-2 A(종가>MA200)와 C(−10~−25% 조정)는
+        # 서로를 밀어내며, 연 추세가 30%를 넘어야 둘이 동시에 성립한다.
+        # 더 완만한 추세를 쓰면 신호가 0건이라 엔진을 테스트할 수 없다.
+        close = sawtooth(n_days, up_total=0.42, phase=j * 19,
+                         start=40_000.0 + 5_000.0 * j)
+        if crash_at is not None and crash_at < n_days:
+            k = np.arange(n_days)
+            decay = np.where(k < crash_at, 1.0,
+                             (1.0 - crash_pct) ** np.clip((k - crash_at) / 40.0, 0, 1))
+            close = close * decay
+        if gap_crash_at is not None and gap_crash_at < n_days:
+            close = close * np.where(np.arange(n_days) < gap_crash_at,
+                                     1.0, 1.0 - gap_crash_pct)
+        c[:, j] = close
+        o[:, j] = np.concatenate(([close[0]], close[:-1]))   # 시가 = 전일 종가
+        if gap_crash_at is not None and gap_crash_at < n_days:
+            # 갭 하락일의 시가도 함께 무너진다 — 손절가를 건너뛰는 상황
+            o[gap_crash_at, j] = close[gap_crash_at]
+        h[:, j] = np.maximum(o[:, j], close) * 1.004
+        lo[:, j] = np.minimum(o[:, j], close) * 0.996
+        cap[:, j] = 1_000_000_000_000.0                       # 1조 — §1-1 통과
+        # PBR/PER은 주가에 비례해야 한다. 종목별 상수로 두면 보유 종목이
+        # 영원히 "비싸지지" 않아 §5-2(고평가 시 K 조이기)가 발동하지 않는다.
+        bps = close[0] / (0.6 + 0.25 * j)                     # 최초 PBR 0.60~1.85
+        eps = close[0] / (6.0 + 2.0 * j)
+        pbr[:, j] = close / bps
+        per[:, j] = close / eps
+
+    panel = PricePanel(
+        tickers=tickers, dates=tuple(dates), open=o, high=h, low=lo, close=c,
+        value=val, market_cap=cap, adjusted=True,
+        listed_since={tk: date(2000, 1, 1) for tk in tickers},
+        per=per, pbr=pbr,
+        sectors={tk: f"S{i // 3}" for i, tk in enumerate(tickers)},
+    )
+    index_closes = np.nanmean(c, axis=1)
+    return panel, index_closes
 
 
 def make_financials() -> list[FinancialRecord]:
