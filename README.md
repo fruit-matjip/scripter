@@ -12,7 +12,7 @@
 | 단계 | 상태 |
 |---|---|
 | ① 규칙 문서화 | 🟡 초안 (v0.2) — 검토 대기 |
-| ② 백테스트 엔진 | ⬜ |
+| ② 백테스트 엔진 | 🟡 **편향 차단 검증 완료** (33 tests) · 엔진 루프 미구현 |
 | ③ 인샘플 백테스트 | ⬜ |
 | ④ 아웃샘플 검증 | ⬜ |
 | ⑤ 모의투자 (최소 3개월) | ⬜ |
@@ -34,8 +34,32 @@
 ```
 docs/trading-rules.md     매매 규칙서. 이 저장소의 기준 문서.
 docs/execution-system.md  자동매매 실행 시스템 설계서. 전략은 다루지 않는다.
-tools/position_sizer.py   규칙서 §3/§4/§6 계산기 (의존성 없음)
+
+backtest/data.py          미래참조·생존편향 방화벽, PIT 재무 저장소
+backtest/indicators.py    §2-2 판정식 (MA/RSI/ATR). 시프트 규약을 함수명에 고정
+backtest/costs.py         §7 비용 모델
+
+tests/test_biases.py      §9-② 4종 편향 차단 검증  <- ②단계의 통과 기준
+tests/test_indicators.py  지표 정확성 (Wilder 원전 손검산)
+tests/synthetic.py        합성 데이터 생성기
+
+tools/position_sizer.py   §3/§4/§6 계산기 (의존성 없음)
+tools/fetch_data.py       KRX 데이터 수집. ⚠️ 로컬 실행 전용 (아래 참조)
 ```
+
+### 데이터는 로컬에서만 받을 수 있다
+
+개발 컨테이너는 외부 네트워크가 차단되어 KRX·DART·야후·네이버 어디에도
+접근할 수 없다. 또 `pykrx`는 KRX 데이터 계정(`KRX_ID`/`KRX_PW`)을 요구한다.
+
+| 작업 | 장소 |
+|---|---|
+| 데이터 수집, 실데이터 백테스트 | **로컬 PC** |
+| 엔진·규칙 개발, 편향 차단 검증 | 개발 컨테이너 (합성 데이터) |
+
+편향 차단 검증을 합성 데이터로 하는 것은 차선책이 아니다. 실데이터로는
+"미래참조가 없다"를 **증명할 수 없다.** 미래를 통제한 데이터로 실험해야
+증명이 된다 — `tests/test_biases.py`의 절단 불변성 테스트가 그 방법이다.
 
 ## 개요
 
@@ -58,7 +82,16 @@ tools/position_sizer.py   규칙서 §3/§4/§6 계산기 (의존성 없음)
 ## 실행
 
 ```bash
-python3 tools/position_sizer.py
+python3 tools/position_sizer.py       # 사이징/리스크 계산 예시
+python3 -m pytest tests/ -q           # 편향 차단 + 지표 검증 (33 tests)
+```
+
+데이터 수집은 로컬 PC에서:
+
+```bash
+pip install pykrx numpy
+export KRX_ID=... KRX_PW=...
+python3 tools/fetch_data.py --from 2015-01-01 --to 2025-12-31 --out data/krx.npz
 ```
 
 ## 원칙
