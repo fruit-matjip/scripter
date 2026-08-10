@@ -1,0 +1,12 @@
+{
+  "name": "scripter",
+  "version": "1.0.0",
+  "private": true,
+  "description": "과일맛집 사내 문서 생성 스크립트",
+  "scripts": {
+    "contract": "node scripts/generate-contract.js"
+  },
+  "dependencies": {
+    "docx": "^9.0.0"
+  }
+}
